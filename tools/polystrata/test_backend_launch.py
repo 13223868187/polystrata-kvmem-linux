@@ -1,0 +1,326 @@
+"""Backend selection without a GPU: exercise dry runs and the real launch handoff."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+
+class BackendLaunch(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="poly backend ")
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        source = root / "source"
+        (source / "serve").mkdir(parents=True)
+        tokenizer = root / "tokenizer"
+        tokenizer.mkdir()
+        for path in (root/"worker.exe", root/"model.gguf", source/"serve/server.py", source/"serve/kvmem.py",
+                     *(tokenizer/name for name in ("vocab.json", "merges.txt", "tokenizer.json", "token_type.json", "chat_template.jinja"))):
+            path.touch()
+        spec = importlib.util.spec_from_file_location("poly_launcher", Path(__file__).with_name("server.py"))
+        self.launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.launcher)
+        self.args = ["server.py", "--source", str(source), "--worker", str(root/"worker.exe"),
+                     "--model", str(root/"model.gguf"), "--tokenizer", str(tokenizer)]
+
+    def invoke(self, extra, dry=True, devices=None):
+        captured = {}
+        def frontend():
+            self.frontend_argv = list(sys.argv)
+            captured.update(json.loads(Path(sys.argv[sys.argv.index("--config")+1]).read_text(encoding="utf-8")))
+            return 0
+        query = mock.Mock(return_value=devices) if devices else mock.Mock(side_effect=AssertionError("unexpected NVIDIA query"))
+        with mock.patch.object(sys, "argv", self.args + extra + (["--dry-run"] if dry else [])), \
+             mock.patch.object(sys, "path", list(sys.path)), \
+             mock.patch.dict(sys.modules, {"serve": SimpleNamespace(server=SimpleNamespace(main=frontend))}), \
+             mock.patch.object(self.launcher.subprocess, "check_output", query), \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.launcher.main(), 0)
+        self.last_stderr = err.getvalue()
+        return json.loads(out.getvalue()) if dry else captured
+
+    def test_mcp_file_reaches_frontend_only(self):
+        path = Path(self.directory.name) / 'mcp config.json'
+        path.write_text('{"mcpServers": {}}', encoding='utf-8')
+        cfg = self.invoke(["--backend", "hip", "--gpu", "0", "--", "--elastic-experts-headroom",
+                           "--mcp-config", str(path), "--threads", "4"], dry=False)
+        self.assertEqual(self.frontend_argv[-2:], ["--mcp-config", str(path.resolve())])
+        self.assertNotIn("--mcp-config", cfg["args"])
+        self.assertNotIn(str(path), cfg["args"])
+        index = cfg["args"].index("--elastic-experts-headroom")
+        self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
+
+    def test_hip_handoff_skips_nvidia_and_keeps_ordinal(self):
+        for dry in (True, False):
+            for gpu in ("0", "1"):
+                with self.subTest(dry=dry, gpu=gpu):
+                    cfg = self.invoke(["--backend", "hip", "--gpu", gpu], dry)
+                    self.assertEqual((cfg["backend"], cfg["gpu"]), ("hip", int(gpu)))
+                    self.assertIn("KVMEM_EXPERIMENTAL", self.last_stderr)
+                    self.assertNotIn("CUDA_DEVICE_ORDER", cfg["env"])
+                    self.assertNotIn("kvmem_monitor_gpu_uuid", cfg)
+                    argv = cfg["args"]
+                    self.assertEqual(argv[argv.index("--kvmem-block-tokens")+1], "32")
+
+    def test_default_cuda_and_uuid_mapping_are_preserved(self):
+        uuid = "GPU-12345678"
+        for backend in ([], ["--backend", "cuda"]):
+            cfg = self.invoke(backend + ["--gpu", uuid], False, "7, " + uuid + "\n")
+            self.assertEqual((cfg["backend"], cfg["gpu"]), ("cuda", 7))
+            self.assertNotIn("KVMEM_EXPERIMENTAL", self.last_stderr)
+            self.assertEqual(cfg["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+            self.assertEqual(cfg["kvmem_monitor_gpu_uuid"], uuid)
+
+    def test_invalid_device_syntax_is_an_admission_error(self):
+        for backend, gpu in (("hip", "-1"), ("hip", "0,1"), ("hip", "GPU-12345678"),
+                             ("hip", "2147483648"), ("hip", "9"*100), ("cuda", "0")):
+            with self.subTest(backend=backend, gpu=gpu), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    self.invoke(["--backend", backend, "--gpu", gpu])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_gemma_formats_and_external_assistant_reach_worker(self):
+        assistant=Path(self.directory.name)/'assistant.gguf'
+        assistant.write_bytes(b'GGUF fixture')
+        for kv in ('f16','int8','int8k'):
+            cfg=self.invoke(['--gpu','GPU-12345678','--kv-type',kv,'--mtp-drafts','3','--draft-model',str(assistant)])
+            argv=cfg['args']
+            self.assertEqual(argv[argv.index('--kv')+1], 'fp16' if kv=='f16' else kv)
+            self.assertEqual(argv[argv.index('--draft-model')+1],str(assistant.resolve()))
+            self.assertIn('--kvmem-mtp',argv)
+
+    def test_inkling_fp8_requires_the_worker_contract_and_keeps_kvmem(self):
+        uuid = 'GPU-12345678'
+        args = ['--gpu', uuid, '--kv-type', 'fp8', '--prefill', '4096', '--reserve', '4096']
+        devices = '0, ' + uuid + '\n'
+        for supported in (False, True):
+            formats = ['f16', 'fp8'] if supported else ['f16']
+            capabilities = {'model_kv_formats': {'inkling2_loop': formats}}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=capabilities):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(args, dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(args, dry=False, devices=devices)
+                worker_args = cfg['args']
+                self.assertEqual(worker_args[worker_args.index('--kv') + 1], 'fp8')
+                self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
+                self.assertIn('--kvmem-budget', worker_args)
+
+    def test_inkling_q8_requires_the_worker_contract_when_gguf_is_inkling(self):
+        import struct
+        uuid = 'GPU-12345678'
+        devices = '0, ' + uuid + '\n'
+        model = Path(self.directory.name) / 'model.gguf'
+        key = b'general.architecture'
+        val = b'inkling2_loop'
+        raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+               + struct.pack('<Q', len(key)) + key
+               + struct.pack('<IQ', 8, len(val)) + val)
+        model.write_bytes(raw)
+        args = ['--gpu', uuid, '--kv-type', 'q8_0']
+        for supported in (False, True):
+            formats = ['f16', 'q8_0'] if supported else ['f16']
+            capabilities = {'model_kv_formats': {'inkling2_loop': formats}}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=capabilities):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(args, dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(args, dry=False, devices=devices)
+                self.assertEqual(cfg['args'][cfg['args'].index('--kv') + 1], 'q8_0')
+
+    def test_hip_gpu_vision_auto_selects_hip_reader_with_cpu_fallback(self):
+        root = Path(self.directory.name)
+        cpu_reader = root / 'strata-vision.exe'
+        hip_reader = root / 'strata-vision-hip.exe'
+        mmproj = root / 'mmproj.gguf'
+        for path in (cpu_reader, hip_reader, mmproj):
+            path.write_bytes(b'fixture')
+        cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                           '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        self.assertTrue(cfg['vision']['gpu'])
+        self.assertEqual(cfg['vision']['cuda_device'], 0)
+        cfg_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(cpu_reader),
+                               '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_cpu['vision'])
+        self.assertFalse(cfg_cpu['vision']['gpu'])
+        # Passing strata-vision-hip.exe directly preserves cpu_exe on GPU and switches to strata-vision.exe on CPU.
+        cfg_hip_explicit = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                        '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_explicit['vision']['exe'], str(hip_reader.resolve()))
+        self.assertEqual(cfg_hip_explicit['vision']['cpu_exe'], str(cpu_reader.resolve()))
+        cfg_hip_to_cpu = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                      '--mmproj', str(mmproj), '--vision-device', 'cpu'])
+        self.assertEqual(cfg_hip_to_cpu['vision']['exe'], str(cpu_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_to_cpu['vision'])
+        self.assertFalse(cfg_hip_to_cpu['vision']['gpu'])
+        # HIP-only layout (no sibling strata-vision.exe) works without cpu_exe.
+        cpu_reader.unlink()
+        cfg_hip_only = self.invoke(['--backend', 'hip', '--gpu', '0', '--vision-worker', str(hip_reader),
+                                    '--mmproj', str(mmproj), '--vision-device', 'gpu'])
+        self.assertEqual(cfg_hip_only['vision']['exe'], str(hip_reader.resolve()))
+        self.assertNotIn('cpu_exe', cfg_hip_only['vision'])
+        self.assertTrue(cfg_hip_only['vision']['gpu'])
+
+    def test_vision_elastic_overlay_flags_and_boundaries(self):
+        root = Path(self.directory.name)
+        vision_exe = root / 'strata-vision.exe'
+        mmproj = root / 'mmproj.gguf'
+        for path in (vision_exe, mmproj):
+            path.write_bytes(b'fixture')
+        uuid = 'GPU-12345678'
+        base = ['--gpu', uuid, '--vision-worker', str(vision_exe), '--mmproj', str(mmproj)]
+
+        # Overlay default: GPU + --vision-elastic auto-tunes elastic_mib (1536 MiB at 1024 tokens)
+        cfg_overlay_default = self.invoke(base + ['--vision-device', 'gpu', '--vision-elastic'])
+        self.assertTrue(cfg_overlay_default['vision']['gpu'])
+        self.assertEqual(cfg_overlay_default['vision']['cuda_device'], 0)
+        self.assertIs(cfg_overlay_default['vision']['elastic'], True)
+        self.assertEqual(cfg_overlay_default['vision']['elastic_mib'], 1536)
+        self.assertNotIn('elastic_idle_s', cfg_overlay_default['vision'])
+
+        # Higher --vision-tokens scales default elastic_mib smoothly
+        cfg_overlay_4k = self.invoke(base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-tokens', '4096'])
+        self.assertEqual(cfg_overlay_4k['vision']['elastic_mib'], 1984)
+
+        # Larger mmproj file scales default elastic_mib cleanly above file size + 640 MiB
+        class _FakeStat:
+            st_size = 1200 * 1024 * 1024
+        with mock.patch.object(Path, 'stat', return_value=_FakeStat()):
+            self.assertEqual(self.launcher.default_vision_elastic_mib(mmproj, 1024), 1856)
+
+        # Overlay explicit overrides: --vision-idle-s and --vision-elastic-mib
+        cfg_overlay = self.invoke(base + ['--vision-device', 'gpu', '--vision-elastic',
+                                          '--vision-idle-s', '15', '--vision-elastic-mib', '2048'])
+        self.assertTrue(cfg_overlay['vision']['gpu'])
+        self.assertEqual(cfg_overlay['vision']['cuda_device'], 0)
+        self.assertIs(cfg_overlay['vision']['elastic'], True)
+        self.assertEqual(cfg_overlay['vision']['elastic_idle_s'], 15.0)
+        self.assertEqual(cfg_overlay['vision']['elastic_mib'], 2048)
+
+        # Resident: GPU without --vision-elastic explicitly pins elastic=False
+        cfg_resident = self.invoke(base + ['--vision-device', 'gpu'])
+        self.assertTrue(cfg_resident['vision']['gpu'])
+        self.assertEqual(cfg_resident['vision']['cuda_device'], 0)
+        self.assertIs(cfg_resident['vision']['elastic'], False)
+        self.assertNotIn('elastic_mib', cfg_resident['vision'])
+
+        # CPU: supports --vision-idle-s without --vision-elastic
+        cfg_cpu = self.invoke(base + ['--vision-device', 'cpu', '--vision-idle-s', '30'])
+        self.assertFalse(cfg_cpu['vision']['gpu'])
+        self.assertEqual(cfg_cpu['vision']['elastic_idle_s'], 30.0)
+        self.assertNotIn('elastic_mib', cfg_cpu['vision'])
+
+        # Rejected combinations
+        rejected_cases = [
+            ['--backend', 'hip', '--gpu', '0', '--vision-worker', str(vision_exe), '--mmproj', str(mmproj),
+             '--vision-device', 'gpu', '--vision-elastic'],
+            base + ['--vision-device', 'cpu', '--vision-elastic'],
+            ['--gpu', uuid, '--vision-device', 'gpu', '--vision-elastic'],
+            base + ['--vision-device', 'gpu', '--vision-elastic-mib', '1536'],
+            base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-elastic-mib', '128'],
+            base + ['--vision-device', 'gpu', '--vision-idle-s', '15'],
+            base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-idle-s', '0'],
+            base + ['--vision-device', 'gpu', '--vision-elastic', '--recall-strategy', 'layerwise'],
+        ]
+        for bad in rejected_cases:
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    self.invoke(bad)
+                self.assertEqual(err.exception.code, 2)
+
+    def test_qwen4_preserves_xhigh_sets_arch_and_enforces_guards(self):
+        import struct
+        model = Path(self.directory.name) / 'model.gguf'
+        def write_arch(arch):
+            key = b'general.architecture'
+            val = arch.encode('utf-8')
+            raw = (struct.pack('<4sIQQ', b'GGUF', 3, 0, 1)
+                   + struct.pack('<Q', len(key)) + key
+                   + struct.pack('<IQ', 8, len(val)) + val)
+            model.write_bytes(raw)
+        for arch, expected_alias in (('qwen4exp', 'kvmem-polystrata-qwen4'),
+                                     ('gemma4', 'kvmem-polystrata-gemma4'),
+                                     ('inkling2_loop', 'kvmem-polystrata-inkling2'),
+                                     ('qwen35moe', 'kvmem-polystrata-qwen35')):
+            write_arch(arch)
+            cfg_alias = self.invoke(['--backend', 'hip', '--gpu', '0'])
+            self.assertEqual(cfg_alias['model_name'], expected_alias)
+        write_arch('qwen4exp')
+        self.assertEqual(self.invoke(['--backend', 'hip', '--gpu', '0', '--model-alias', 'custom-q4'])['model_name'], 'custom-q4')
+        for requested, expected in (('xhigh', 'xhigh'), ('max', 'xhigh'), ('medium', 'high'), ('minimal', 'low')):
+            cfg = self.invoke(['--backend', 'hip', '--gpu', '0', '--reasoning-effort', requested])
+            self.assertEqual(cfg['arch'], 'qwen4exp')
+            self.assertEqual(cfg['model_name'], 'kvmem-polystrata-qwen4')
+            self.assertEqual(cfg['reasoning_effort'], expected)
+        cfg_on = self.invoke(['--backend', 'hip', '--gpu', '0', '--thinking-mode', 'on'])
+        self.assertEqual(cfg_on['arch'], 'qwen4exp')
+        self.assertEqual(cfg_on['reasoning_effort'], 'high')
+        draft = Path(self.directory.name) / 'draft.gguf'
+        draft.write_bytes(b'GGUF')
+        with self.assertRaises(SystemExit):
+            self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(draft)])
+
+        # Valid external homogeneous MTP GGUF (both blk.<n_layer> and blk.0 sidecar) is accepted and forwarded
+        def write_mtp_gguf(path, arch, tensor_name):
+            key = b'general.architecture'
+            val = arch.encode('utf-8')
+            tname = tensor_name.encode('utf-8')
+            raw = (struct.pack('<4sIQQ', b'GGUF', 3, 1, 1)
+                   + struct.pack('<Q', len(key)) + key + struct.pack('<IQ', 8, len(val)) + val
+                   + struct.pack('<Q', len(tname)) + tname + struct.pack('<IQIQ', 1, 4, 0, 0))
+            raw += b'\0' * (-len(raw) % 32) + b'\0' * 16
+            path.write_bytes(raw)
+
+        ext_mtp = Path(self.directory.name) / 'qwen4-mtp-blk0.gguf'
+        write_mtp_gguf(ext_mtp, 'qwen4exp', 'blk.0.nextn.eh_proj.weight')
+        cfg_ext = self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)])
+        self.assertIn('--draft-model', cfg_ext['args'])
+        self.assertEqual(cfg_ext['args'][cfg_ext['args'].index('--draft-model') + 1], str(ext_mtp.resolve()))
+
+        bad_arch_mtp = Path(self.directory.name) / 'dflash-draft.gguf'
+        write_mtp_gguf(bad_arch_mtp, 'dflash', 'blk.0.nextn.eh_proj.weight')
+        with self.assertRaises(SystemExit):
+            self.invoke(['--backend', 'hip', '--gpu', '0', '--mtp-drafts', '2', '--draft-model', str(bad_arch_mtp)])
+
+        for forbidden in ('--dflash2', '--basinkv', '--kv-sparse', '--kv-resident'):
+            with self.assertRaises(SystemExit):
+                self.invoke(['--backend', 'hip', '--gpu', '0', '--', forbidden])
+        uuid = 'GPU-12345678'
+        devices = '0, ' + uuid + '\n'
+        for supported in (False, True):
+            caps = {'model_architectures': ['qwen35moe', 'gemma4', 'qwen4exp'] if supported else ['qwen35moe', 'gemma4']}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                if not supported:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(['--gpu', uuid, '--kv-type', 'q8_0'], dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(['--gpu', uuid, '--kv-type', 'q8_0'], dry=False, devices=devices)
+                self.assertEqual(cfg['arch'], 'qwen4exp')
+        for ext_ok in (False, True):
+            caps = {'model_architectures': ['qwen35moe', 'gemma4', 'qwen4exp'], 'external_mtp_gguf': ext_ok}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                if not ext_ok:
+                    with self.assertRaises(SystemExit):
+                        self.invoke(['--gpu', uuid, '--kv-type', 'q8_0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)],
+                                    dry=False, devices=devices)
+                    continue
+                cfg = self.invoke(['--gpu', uuid, '--kv-type', 'q8_0', '--mtp-drafts', '2', '--draft-model', str(ext_mtp)],
+                                  dry=False, devices=devices)
+                self.assertIn('--draft-model', cfg['args'])
+
+
+if __name__ == "__main__":
+    unittest.main()

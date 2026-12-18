@@ -1,0 +1,111 @@
+================================================================
+evidence/06-gateway-linux.txt
+在 WSL2 (Ubuntu 24.04, Node 22.24.0) 上实跑打补丁后的网关
+2026-12-17
+================================================================
+
+【1】环境
+  Ubuntu 24.04.5 LTS (WSL2), 内核 6.18.33.2-microsoft-standard-WSL2
+  Node v22.24.0 / npm 10.9.9
+  undici 8.14.1（npm install 拉到的版本，package.json 要求 ^8.14.0）
+
+【2】语法检查
+  $ node --check server.mjs
+  → OK（无输出）
+
+【3】启动（config.linux.json → config.json）
+  $ node server.mjs
+  [10:09:06.961] 网关已启动 http://0.0.0.0:8100  （仅 IPv4）
+  [10:09:06.962]   局域网 IPv4 http://172.17.140.33:8100/v1   (eth0)
+  [10:09:06.962]   /v1/models            SPEC 模型清单
+  [10:09:06.962]   /v1/chat/completions  对话（自动路由 + 懒启动）
+  [10:09:06.962]   /admin/status         当前加载状态
+  [10:09:06.962]   内部端口 llama=8199 ninfer=8198 polystrata=8197
+  [10:09:06.962] [tunnel] 已在 config.json 中禁用（phoneTunnel.enabled=false）
+
+  说明：绑 0.0.0.0（config.linux.json 的 host），日志自己标了「仅 IPv4」。
+        phoneTunnel.enabled=false 生效，没去碰 C:\Windows\...\ssh.exe。
+
+【4】/health
+  $ curl -s http://127.0.0.1:8100/health
+  {"ok":true,"live":null,"models":3}
+
+【5】/v1/models（SPEC v1.1 扩展字段齐全）
+  $ curl -s http://127.0.0.1:8100/v1/models
+  {"object":"list","data":[{"id":"qwen4-35b-a3b-gsq-iq2s","object":"model","created":0,
+   "owned_by":"polystrata","name":"Qwen4-35B-A3B GSQ-RCO IQ2_S abliterated（纯文本）",
+   "top_provider":{"context_length":262144,"max_completion_tokens":32768},
+   "context_length":262144,
+   "architecture":{"input_modalities":["text"],"output_modalities":["text"],"modality":"text->text"},
+   "reasoning":{"supported_efforts":["none","low","high","xhigh"],"default_effort":"high","mandatory":false},
+   "supported_parameters":["max_tokens","max_completion_tokens","temperature","top_p","top_k",
+                           "stop","seed","tools","tool_choice","reasoning","reasoning_effort"],
+   "pricing":{"unit":"credits","per":1000,"prompt":"0","completion":"0"}}, ...]}
+  → 3 条模型全部返回，字段与 Windows 侧一致。
+
+【6】/admin/status
+  {"live":null,"ollamaLoaded":[],
+   "configModels":[{"id":"qwen4-35b-a3b-gsq-iq2s","backend":"polystrata"},
+                   {"id":"qwen4-35b-a3b-ud-iq2xs","backend":"polystrata"},
+                   {"id":"qwen4-35b-a3b-gsq-iq3xxs","backend":"polystrata"}],
+   "tunnel":{"enabled":false,"running":false,"connected":false,"pid":null,"port":8100,
+             "sshAlias":"phone","hotspotIP":null,"connects":0,"lastConnectedAt":null,"lastError":null}}
+
+【7】懒启动 + detached 进程组 + kill 链路（假后端验证）
+  用一个 bash 假后端（内部 fork 一个 sleep 600 模拟 strata-poly 子进程，
+  并起 8197 的 /v1/models）替代真 worker：
+
+  $ curl -X POST http://127.0.0.1:8101/v1/chat/completions -d '{"model":"fake-model",...}'
+  [10:09:23.377] 启动 fake-model → :8197
+  [10:09:23.377]   /root/gwtest2/fakebin/fakepy
+  [10:09:23.377]   --dummy --host 127.0.0.1 --port 8197
+  [10:09:23.892] fake-model 就绪（0.5s）
+
+  进程树（关键：父 bash + 子 sleep 都在）：
+    $ pgrep -af fakepy
+    6472 /bin/bash /root/gwtest2/fakebin/fakepy --dummy --host 127.0.0.1 --port 8197
+    fakepy.log: fakepy started pid=6472 / child=6473
+
+  $ curl -X POST http://127.0.0.1:8101/admin/unload
+  {"ok":true}
+  [10:09:23.913] 停止 fake-model（admin unload）
+  [10:09:23.915] fake-model 退出 code=null sig=SIGKILL
+
+  $ pgrep -af fakepy
+  → 空。父子进程一起被清掉（detached:true + process.kill(-pid) 生效）。
+
+  同时验证：--host/--port 被正确插到 args 末尾（"（--dummy --host 127.0.0.1 --port 8197）"），
+  没有插到 `--` 之后。
+
+【8】start-gateway.sh / stop-gateway.sh
+  $ ./start-gateway.sh --daemon
+  网关已启动 pid=6526  日志: logs/boot.log
+  $ curl -s http://127.0.0.1:8100/health
+  {"ok":true,"live":null,"models":3}
+
+  重复启动：
+  $ ./start-gateway.sh --daemon
+  已在运行（pid 6526）
+
+  停止：
+  $ ./stop-gateway.sh
+  已停止网关 pid=6526
+  $ curl -s http://127.0.0.1:8100/health
+  → 连不上（符合预期），pid 文件已删
+
+  幂等：
+  $ ./stop-gateway.sh
+  没有在跑的东西
+
+  缺 config 时的保护：
+  $ ./start-gateway.sh --daemon
+  缺少 config.json，先 cp config.linux.json config.json
+
+【9】没验证的部分（需要真 GPU + 真模型）
+  - 真实 strata-poly 的懒启动（本机无 GPU 直通，跑不了 CUDA）
+  - /v1/chat/completions 端到端出字
+  - 128K 长 prompt 不触发 UND_ERR_HEADERS_TIMEOUT（undici 补丁逻辑未改，但需实机确认）
+  - 模型切换时 killOwnedBackends() 对真实进程名的匹配
+  这些留到 Linux 裸机上按 gateway/PATCHES.md 第四节 5 条逐项验。
+
+================================================================

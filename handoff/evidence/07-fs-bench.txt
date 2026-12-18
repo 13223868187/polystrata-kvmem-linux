@@ -1,0 +1,54 @@
+================================================================
+evidence/07-fs-bench.txt
+9p(/mnt/d) vs ext4(/root) 读性能对比
+WSL2 Ubuntu 24.04, 2026-12-17
+================================================================
+
+方法：drop_caches 后单进程 Python 读取器，同一份 gguf 前 512 MiB 拷到 ext4 做对照。
+
+【环境】
+  /mnt/d  → 9p (drvfs, aname=drvfs;path=D:\,cache=0x5,msize=65536)
+  /root   → ext4 (/dev/sdd, WSL 虚拟磁盘)
+
+【顺序读 512 MiB（drop_caches 后）】
+  9p      2.73 s  →   187 MB/s
+  ext4    0.26 s  →  1960 MB/s
+  → 10.5×。但这是**一次性**开销，只影响首次加载模型。
+
+【4K 随机读 3000 次（drop_caches 后）】
+  9p      1.03 s  →  2905 IOPS    11.3 MB/s
+  ext4    0.51 s  →  5932 IOPS    23.2 MB/s
+  → 2.0×。这才是模型加载/专家回读的真实场景。
+
+【4K 随机读 3000 次（页缓存热）】
+  9p      0.38 s  →   7864 IOPS    30.7 MB/s
+  ext4    0.01 s  → 517202 IOPS  2020.3 MB/s
+  → 66×，但这只是页缓存命中率差异（9p cache=0x5 不全缓存），不是真实 I/O。
+
+【结论】
+  旧文档「9p 会严重拖慢读取」是按顺序带宽 10× 推的，对 decode 不成立：
+  模型加载后权重常驻显存，decode 11.4 tok/s 与文件系统无关。
+  随机读只慢 2×，不值得为它花 23 GB 磁盘和一次拷贝。
+
+【附：scripts/08-bench-fs.sh 在 WSL 上的实跑输出（SEQ_MB=64 RAND_N=200 缩短版）】
+  == 环境 ==
+  Filesystem     Type  1K-blocks      Used Available Use% Mounted on
+  D:\            9p    556888220 329128020 227760200  60% /mnt/d
+  /dev/sdd       ext4 1055762868  27499272 974560124   3% /
+  源文件 : /mnt/d/ninfer/models/qwen4/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf (15G)
+
+  == 顺序读 64 MiB（drop_caches 后）==
+  源       272 MB/s   (64 MiB in 0.24 s)
+  本地     1793 MB/s   (64 MiB in 0.04 s)
+
+  == 4096B 随机读 200 次（drop_caches 后）==
+  源      2861 IOPS     (11.2 MB/s, blk=4096)
+  本地     6602 IOPS     (25.8 MB/s, blk=4096)
+
+  == 4096B 随机读 200 次（页缓存热，测缓存上限）==
+  源      8298 IOPS     (32.4 MB/s, blk=4096)
+  本地   578648 IOPS     (2260.3 MB/s, blk=4096)
+
+  脚本可跑，输出格式正常。
+
+================================================================

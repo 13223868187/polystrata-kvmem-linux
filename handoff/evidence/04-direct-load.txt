@@ -1,0 +1,35 @@
+目的：绕过前端，直接验证 worker 能否装载该 GGUF（含 PLE 表）。
+命令：
+  build-polystrata/strata-poly \
+    --model .../Qwen4-35B-A3B-Uncensored-UD-IQ2_XS-00001-of-00002.gguf \
+    --ple-gguf .../Qwen4-35B-A3B-ngram-IQ4_NL.gguf \
+    --kv q8_0 --max-context 4096 --prompt-batch 128 --vram-reserve-mib 256 \
+    --kvmem-host-mib 2048 --kvmem-block-tokens 32 \
+    --window 1 --no-draft --lookup 0 --tokens 1,2,3,4 --max-new 8
+
+输出（节选）：
+  strata-poly: qwen4: PLE table from .../Qwen4-35B-A3B-ngram-IQ4_NL.gguf (IQ4_NL, 160003584 rows, 10.73 GiB, mmap)
+  strata-poly: STRATA_POLY_TRIM_STACK: GPU stack limit 1024 -> 464 B/thread
+  strata-poly: Qwen4 q8_0 KV cache: 544 bytes a row
+  strata-poly: Qwen4 STRATA_GDN_MMA: prefill through chunked GDN MMA (sigmoid gate)
+  strata-poly: post-cache VRAM audit: +48 MiB (graphs=48 MiB) -> effective reserve 304 MiB
+  strata-poly: 8.7 GiB of RAM free for 5.0 GiB of experts outside VRAM: they do not fit,
+               so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)
+  strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe 1.7 GB/s -> expert swaps 8 (base 64)
+  strata-poly: loaded in 64.8 s; 4842 of 10240 routed experts in VRAM (4.5 GiB), 11 CPU threads
+  strata-poly: 4862 MiB of RAM for the 5.0 GiB of experts outside VRAM; the others come from
+               the file cache when a token needs them (--ram-experts-mib, -1 for all)
+  strata-poly: eos_ids=248046,248044
+  prompt 4 tokens 1.5 tok/s, generated 8 tokens 4.10 tok/s (length);
+    experts from VRAM 51.1%, CPU experts 332.3 ms/token, router wait 0.0 ms/token,
+    56 experts swapped into VRAM
+  strata-poly: async swap ranker: 7 hits, 2 misses
+  生成 token：5,6,363,198,1,46474,4,5
+
+结论：
+  - IQ2_XS 张量被 strata-poly 的 quant 层正常接受（src/quant/types.cpp 的 kTable 含 IQ2_XS）
+  - --ple-gguf 生效：日志明确打印 PLE table ... 10.73 GiB, mmap
+  - Exit status 0，整进程 71.73 s（含 64.8 s 加载）
+  - 峰值 RSS 1.79 GB（专家大部分靠 mmap/file cache，不常驻）
+
+注意：模型读自 /mnt/d（9p，实测 160 MB/s），裸机上改成本地 ext4 会明显更快。

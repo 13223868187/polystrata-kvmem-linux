@@ -1,0 +1,201 @@
+{
+  "port": 8100,
+  "host": "0.0.0.0",
+  "internalLlamaPort": 8199,
+  "internalNinferPort": 8198,
+  "internalPolystrataPort": 8197,
+  "ollamaBase": "http://127.0.0.1:11434",
+  "loadTimeoutMs": 240000,
+  "killStrayOnSwitch": true,
+  "evictOllamaBeforeLlama": false,
+  "logRequests": true,
+  "phoneTunnel": {
+    "enabled": false
+  },
+  "models": [
+    {
+      "id": "qwen4-35b-a3b-gsq-iq2s",
+      "backend": "polystrata",
+      "name": "Qwen4-35B-A3B GSQ-RCO IQ2_S abliterated（纯文本）",
+      "context_length": 262144,
+      "max_completion_tokens": 32768,
+      "input": ["text"],
+      "reasoning": {
+        "supported_efforts": ["none", "low", "high", "xhigh"],
+        "default_effort": "high",
+        "mandatory": false
+      },
+      "supported_parameters": [
+        "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "top_k", "stop", "seed", "tools", "tool_choice",
+        "reasoning", "reasoning_effort"
+      ],
+      "owned_by": "polystrata",
+      "spawn": {
+        "engine": "/opt/kvmem-venv/bin/python3",
+        "cwd": "/root/polystrata-kvmem",
+        "env": {
+          "STRATA_FATTN": "1",
+          "STRATA_FDEC": "1",
+          "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+          "STRATA_UNDECLARED_TOOL_CALLS": "call"
+        },
+        "pathPrepend": ["/usr/local/cuda/lib64"],
+        "args": [
+          "/root/polystrata-kvmem/tools/polystrata/server.py",
+          "--source", "/root/polystrata-kvmem",
+          "--worker", "/root/polystrata-kvmem/build-polystrata/strata-poly",
+          "--model", "/mnt/winmodels/ninfer/models/qwen4/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+          "--kvmem-block-tokens", "32",
+          "--thinking-mode", "default",
+          "--no-preserve-thinking",
+          "--budget", "32768",
+          "--host-mib", "4096",
+          "--prefill", "512",
+          "--sink", "10240",
+          "--recent", "1024",
+          "--retained-sessions", "1",
+          "--model-alias", "qwen4-35b-a3b-gsq-iq2s",
+          "--context", "262144",
+          "--reserve", "4096",
+          "--vram-reserve-mib", "256",
+          "--concurrency", "1",
+          "--max-tokens", "32768",
+          "--kv-type", "q8_0",
+          "--mtp-drafts", "3",
+          "--query-scorer", "page-softmax",
+          "--score-agg", "mean",
+          "--graph-alpha", "0.2",
+          "--no-lrfu",
+          "--thinking-budget", "8192",
+          "--",
+          "--expert-swaps", "256",
+          "--defer-rank", "0"
+        ]
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq2xs",
+      "backend": "polystrata",
+      "name": "Qwen4-35B-A3B Uncensored UD-IQ2_XS（纯文本，最省显存）",
+      "context_length": 262144,
+      "max_completion_tokens": 32768,
+      "input": ["text"],
+      "reasoning": {
+        "supported_efforts": ["none", "low", "high", "xhigh"],
+        "default_effort": "high",
+        "mandatory": false
+      },
+      "supported_parameters": [
+        "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "top_k", "stop", "seed", "tools", "tool_choice",
+        "reasoning", "reasoning_effort"
+      ],
+      "owned_by": "polystrata",
+      "spawn": {
+        "engine": "/opt/kvmem-venv/bin/python3",
+        "cwd": "/root/polystrata-kvmem",
+        "env": {
+          "STRATA_FATTN": "1",
+          "STRATA_FDEC": "1",
+          "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+          "STRATA_UNDECLARED_TOOL_CALLS": "call"
+        },
+        "pathPrepend": ["/usr/local/cuda/lib64"],
+        "args": [
+          "/root/polystrata-kvmem/tools/polystrata/server.py",
+          "--source", "/root/polystrata-kvmem",
+          "--worker", "/root/polystrata-kvmem/build-polystrata/strata-poly",
+          "--model", "/mnt/winmodels/ninfer/models/qwen4/Qwen4-35B-A3B-Uncensored-UD-IQ2_XS-00001-of-00002.gguf",
+          "--kvmem-block-tokens", "32",
+          "--thinking-mode", "default",
+          "--no-preserve-thinking",
+          "--budget", "32768",
+          "--host-mib", "4096",
+          "--prefill", "512",
+          "--sink", "10240",
+          "--recent", "1024",
+          "--retained-sessions", "1",
+          "--model-alias", "qwen4-35b-a3b-ud-iq2xs",
+          "--context", "262144",
+          "--reserve", "4096",
+          "--vram-reserve-mib", "256",
+          "--concurrency", "1",
+          "--max-tokens", "32768",
+          "--kv-type", "q8_0",
+          "--mtp-drafts", "3",
+          "--query-scorer", "page-softmax",
+          "--score-agg", "mean",
+          "--graph-alpha", "0.2",
+          "--no-lrfu",
+          "--thinking-budget", "8192",
+          "--",
+          "--expert-swaps", "256",
+          "--defer-rank", "0"
+        ]
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b-gsq-iq3xxs",
+      "backend": "polystrata",
+      "name": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS（质量档，更吃内存）",
+      "context_length": 262144,
+      "max_completion_tokens": 32768,
+      "input": ["text"],
+      "reasoning": {
+        "supported_efforts": ["none", "low", "high", "xhigh"],
+        "default_effort": "high",
+        "mandatory": false
+      },
+      "supported_parameters": [
+        "max_tokens", "max_completion_tokens", "temperature", "top_p",
+        "top_k", "stop", "seed", "tools", "tool_choice",
+        "reasoning", "reasoning_effort"
+      ],
+      "owned_by": "polystrata",
+      "spawn": {
+        "engine": "/opt/kvmem-venv/bin/python3",
+        "cwd": "/root/polystrata-kvmem",
+        "env": {
+          "STRATA_FATTN": "1",
+          "STRATA_FDEC": "1",
+          "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+          "STRATA_UNDECLARED_TOOL_CALLS": "call"
+        },
+        "pathPrepend": ["/usr/local/cuda/lib64"],
+        "args": [
+          "/root/polystrata-kvmem/tools/polystrata/server.py",
+          "--source", "/root/polystrata-kvmem",
+          "--worker", "/root/polystrata-kvmem/build-polystrata/strata-poly",
+          "--model", "/mnt/winmodels/ninfer/models/qwen4/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+          "--kvmem-block-tokens", "32",
+          "--thinking-mode", "default",
+          "--no-preserve-thinking",
+          "--budget", "32768",
+          "--host-mib", "4096",
+          "--prefill", "512",
+          "--sink", "10240",
+          "--recent", "1024",
+          "--retained-sessions", "1",
+          "--model-alias", "qwen4-35b-a3b-gsq-iq3xxs",
+          "--context", "262144",
+          "--reserve", "4096",
+          "--vram-reserve-mib", "256",
+          "--concurrency", "1",
+          "--max-tokens", "32768",
+          "--kv-type", "q8_0",
+          "--mtp-drafts", "3",
+          "--query-scorer", "page-softmax",
+          "--score-agg", "mean",
+          "--graph-alpha", "0.2",
+          "--no-lrfu",
+          "--thinking-budget", "8192",
+          "--",
+          "--expert-swaps", "256",
+          "--defer-rank", "0"
+        ]
+      }
+    }
+  ],
+  "hidden": []
+}

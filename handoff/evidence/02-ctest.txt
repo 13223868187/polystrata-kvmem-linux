@@ -1,0 +1,16 @@
+命令：
+  ctest --test-dir build-polystrata --output-on-failure -R '^poly_kvmem_(history|sessions)_test$'
+
+输出：
+  Test project /root/kvmem/build-polystrata
+      Start 385: poly_kvmem_history_test
+  1/2 Test #385: poly_kvmem_history_test ..........   Passed    0.00 sec
+      Start 386: poly_kvmem_sessions_test
+  2/2 Test #386: poly_kvmem_sessions_test .........   Passed    0.00 sec
+
+  100% tests passed, 0 tests failed out of 2
+
+  Total Test time (real) =   0.02 sec
+
+备注：这两个目标需要 -DSTRATA_BUILD_TESTS=ON（方案 3.2 写的是 OFF，与 5.2 矛盾）。
+另注：-R 的正则不要在 PowerShell 里转义成 \$，否则 bash 会收到字面量 \$ 导致 "No tests were found!!!"。

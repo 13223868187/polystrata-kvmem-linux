@@ -1,0 +1,30 @@
+环境：WSL2 / Ubuntu 24.04.5 / CUDA 13.2.86 / GCC 13.3.0 / CMake 3.28.3 / Ninja 1.11.1
+GPU ：NVIDIA GeForce RTX 4060 Laptop GPU (sm_89, 8188 MiB)
+日期：2026-12-15
+
+== 补丁链 ==
+polystrata: 7c055a76967e + 10 patches ready
+polystrata: 7c055a76967e + 10 patches ready      (--check 回环校验同样通过)
+
+== configure 关键输出 ==
+-- The CUDA compiler identification is NVIDIA 13.2.86
+-- Found CUDAToolkit: /usr/local/cuda/targets/x86_64-linux/include (found version "13.2.86")
+-- Strata: CUDA enabled, arch 89-real
+-- Strata: CUDA 13.2.86 cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill enabled
+-- Configuring done (25.1s)
+-- Build files have been written to: /root/kvmem/build-polystrata
+
+注：configure 阶段提示 "no python3 with numpy was found ... iq_parity fixtures ... not registered"，
+属正常现象（该 fixtures 测试未注册），不影响 strata-poly 构建。
+
+== 构建结尾 ==
+[180/182] Building CUDA object CMakeFiles/strata-poly.dir/src/poly/kvmem_capture.cu.o
+[181/182] Building CXX object CMakeFiles/strata-poly.dir/src/poly/conversation_disk_store.cpp.o
+[182/182] Linking CXX executable strata-poly
+
+== 产物 ==
+-rwxr-xr-x 1 root root 68022312 Dec 15 11:55 build-polystrata/strata-poly
+
+== 编译告警（均为 warning，无 error）示例 ==
+src/kernels/cuda/iq_kernels.cu(7198): warning #128-D: loop is not reachable
+src/kernels/cuda/iq_kernels.cu(8716): warning #177-D: function "w2_h2" was declared but never referenced

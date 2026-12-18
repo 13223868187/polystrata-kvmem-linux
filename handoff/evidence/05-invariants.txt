@@ -1,0 +1,21 @@
+==== 开始: 2026-12-15T17:26:45+08:00 ====
+0 MiB, 8188 MiB
+
+PASS  capabilities advertise budget planning  [C12]  _mtp_gguf":true,"qwen4_dmtp":true,"qwen4_dmtp_max_drafts":7}
+PASS  capabilities advertise qwen4 DMTP  [C12]  version":1,"external_mtp_gguf":true,"qwen4_dmtp":true,"qwen4_dmtp_max_drafts":7}
+PASS  eager caches, ledger reported  [C1]  payload_mib=475
+PASS  aux and host tiers reported  [C2]  
+PASS  request admitted as resident  [C5]  
+PASS  vram pool stays out of a KVMem budget  [C1]  
+PASS  lazy caches reserve the payload before the arena  [C1]  arena_reserve_mib=798 payload_mib=475 aux_mib=41
+PASS  budget quote emitted  [C1]  budget=36864 maximum=51680 minimum=13312
+PASS  over-capacity request admitted as pressure  [C5]  
+PASS  host overflow refused with byte counts  [C2]  
+PASS  basinkv refused under KVMem  [C11]  
+PASS  kv-resident refused under KVMem  [C11]  
+PASS  q4_0 refused under KVMem  [C11]  
+PASS  nvfp4 refused under KVMem  [C11]  
+all invariants hold
+
+==== 结束: 2026-12-15T17:37:52+08:00 rc=0 ====
+0 MiB, 8188 MiB

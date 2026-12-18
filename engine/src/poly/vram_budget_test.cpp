@@ -1,0 +1,802 @@
+#include "strata/poly/vram_budget.hpp"
+#include "vram_physical.hpp"
+
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+using namespace strata::poly;
+
+namespace {
+
+int failed = 0;
+#define CHECK(x)                                                                             \
+    do {                                                                                     \
+        if (!(x)) {                                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                \
+            ++failed;                                                                        \
+        }                                                                                    \
+    } while (0)
+
+constexpr uint64_t MiB = uint64_t(1) << 20;
+constexpr uint64_t GiB = uint64_t(1) << 30;
+
+void test_wddm_floor_and_reserve() {
+    VramBudgetConfig wddm_cfg{};
+    wddm_cfg.wddm_active = true;
+    wddm_cfg.reserve_bytes = 256 * MiB;
+    wddm_cfg.wddm_floor_bytes = 1 * GiB;
+
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 7500 * MiB;
+    snap.dxgi_usage_bytes = 6600 * MiB;   // only 900 MiB under budget (< 1 GiB WDDM floor)
+    snap.cuda_free_bytes = 1200 * MiB;
+
+    const VramPressureDecision d1 = evaluate_vram_budget(wddm_cfg, snap);
+    CHECK(d1.effective_margin_bytes == 1 * GiB);
+    CHECK(d1.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d1.shrink_target_bytes == 124 * MiB);   // 6600 + 1024 - 7500 = 124 MiB
+
+    // Non-WDDM honors lower 256 MiB reserve without 1 GiB floor.
+    VramBudgetConfig linux_cfg = wddm_cfg;
+    linux_cfg.wddm_active = false;
+    const VramPressureDecision d2 = evaluate_vram_budget(linux_cfg, snap);
+    CHECK(d2.effective_margin_bytes == 256 * MiB);
+    CHECK(d2.action == VramPressureAction::GrowCache);
+
+    // Explicit reserve above 1 GiB is honored on WDDM.
+    VramBudgetConfig large_cfg = wddm_cfg;
+    large_cfg.reserve_bytes = 2560 * MiB;
+    const VramPressureDecision d3 = evaluate_vram_budget(large_cfg, snap);
+    CHECK(d3.effective_margin_bytes == 2560 * MiB);
+    CHECK(d3.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d3.shrink_target_bytes == 1660 * MiB);  // 6600 + 2560 - 7500 = 1660 MiB
+}
+
+void test_dual_dxgi_and_cuda_constraints_with_vpool() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1 * GiB;
+    cfg.wddm_floor_bytes = 1 * GiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    // Case 1: DXGI looks fine, but unmapped vpool_ + external alloc pushed cuda_free below 1 GiB.
+    VramBudgetSnapshot s1{};
+    s1.dxgi_valid = true;
+    s1.dxgi_budget_bytes = 7500 * MiB;
+    s1.dxgi_usage_bytes = 5500 * MiB;
+    s1.cuda_free_bytes = 800 * MiB;
+    s1.vpool_bytes = 300 * MiB;
+    s1.kv_step_bytes = 32 * MiB;
+
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, s1);
+    CHECK(d1.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d1.shrink_target_bytes == 224 * MiB);    // 1024 - 800
+    CHECK(d1.vpool_release_bytes == 224 * MiB);    // idle vpool handles cover the whole release
+
+    // Case 2: External hog drops dxgi_budget_bytes below dxgi_usage + 1 GiB while vpool_ is empty.
+    VramBudgetSnapshot s2{};
+    s2.dxgi_valid = true;
+    s2.dxgi_budget_bytes = 5900 * MiB;
+    s2.dxgi_usage_bytes = 5200 * MiB;
+    s2.cuda_free_bytes = 1100 * MiB;
+    s2.vpool_bytes = 0;
+
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, s2);
+    CHECK(d2.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d2.shrink_target_bytes == 324 * MiB);    // 5200 + 1024 - 5900 = 324 MiB
+    CHECK(d2.vpool_release_bytes == 0);
+
+    // Case 3: cover() extra_need_bytes satisfied by vpool_ without hitting CUDA, while DXGI stays within budget.
+    VramBudgetSnapshot s3{};
+    s3.dxgi_valid = true;
+    s3.dxgi_budget_bytes = 7500 * MiB;
+    s3.dxgi_usage_bytes = 6000 * MiB;
+    s3.cuda_free_bytes = 1024 * MiB;   // right at 1 GiB floor
+    s3.vpool_bytes = 128 * MiB;
+    s3.extra_need_bytes = 64 * MiB;
+
+    const VramPressureDecision d3 = evaluate_vram_budget(cfg, s3);
+    CHECK(d3.can_cover_need);
+    CHECK(d3.action != VramPressureAction::ShrinkAndFree);
+
+    // Case 4: cover() extra_need_bytes breaches DXGI budget even though vpool_ has handles.
+    VramBudgetSnapshot s4 = s3;
+    s4.dxgi_usage_bytes = 6450 * MiB;  // 6450 + 1024 + 64 = 7538 > 7500
+    const VramPressureDecision d4 = evaluate_vram_budget(cfg, s4);
+    CHECK(!d4.can_cover_need);
+    CHECK(d4.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d4.shrink_target_bytes == 38 * MiB);
+    CHECK(d4.vpool_release_bytes == 38 * MiB);     // preserves 64 MiB in vpool_ for extra_need_bytes
+}
+
+void test_hysteresis_hold_and_grow() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1 * GiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 8000 * MiB;
+    snap.dxgi_usage_bytes = 6000 * MiB;
+    snap.kv_step_bytes = 32 * MiB;  // slack = 64 MiB
+    // keep_with_slack = 1024 + 64 = 1088 MiB
+    // With cuda_free = 1120 MiB -> headroom = 32 MiB < 64 MiB hysteresis -> Hold.
+    snap.cuda_free_bytes = 1120 * MiB;
+    const VramPressureDecision hold = evaluate_vram_budget(cfg, snap);
+    CHECK(hold.action == VramPressureAction::Hold);
+    CHECK(hold.grow_budget_bytes == 0);
+
+    // With cuda_free = 1200 MiB -> cuda_headroom = 112 MiB, dxgi_headroom = 912 MiB -> GrowCache 112 MiB.
+    snap.cuda_free_bytes = 1200 * MiB;
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.grow_budget_bytes == 112 * MiB);
+}
+
+void test_rate_limiter() {
+    VramBudgetRateLimiter lim(120);
+    CHECK(lim.should_poll(0, 64 * MiB, false));
+    VramBudgetSnapshot s{};
+    s.cuda_free_bytes = 1500 * MiB;
+    lim.record_poll(100, 64 * MiB, s);
+
+    CHECK(!lim.should_poll(150, 64 * MiB, false));   // within 120 ms and same kv_step
+    CHECK(lim.should_poll(220, 64 * MiB, false));    // elapsed == 120 ms
+    CHECK(lim.should_poll(150, 96 * MiB, false));    // kv_step grew (new batch sequence joined)
+    CHECK(lim.should_poll(150, 64 * MiB, true));     // forced poll
+}
+
+void test_kv_step_and_overflow_safety() {
+    // Non-pool mode (pg_ == 0): caller passes grain_ (e.g. 2 MiB); unit fallback must never divide by zero.
+    const std::vector<KvStepEntry> entries = {
+        {256 * 1024, 1},   // seq 0 K
+        {256 * 1024, 1},   // seq 0 V
+        {256 * 1024, 1},   // seq 1 K
+        {256 * 1024, 1},   // seq 1 V
+    };
+    const size_t step = compute_kv_step_bytes(128, 2 * 1024 * 1024, entries);
+    // Each entry: 128 * 256 KiB = 32 MiB -> total across 2 sequences = 128 MiB.
+    CHECK(step == 128 * 1024 * 1024);
+    CHECK(compute_kv_step_bytes(128, 0, {{1024, 1}}) == 128 * 1024);
+
+    // Saturating math near UINT64_MAX must not wrap.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = std::numeric_limits<uint64_t>::max() - 1024;
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = std::numeric_limits<uint64_t>::max() - 512;
+    snap.dxgi_usage_bytes = std::numeric_limits<uint64_t>::max() - 4096;
+    snap.cuda_free_bytes = 100 * MiB;
+    snap.extra_need_bytes = 4096;
+    const VramPressureDecision ov = evaluate_vram_budget(cfg, snap);
+    CHECK(ov.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!ov.can_cover_need);
+    CHECK(ov.shrink_target_bytes > 0);
+
+    // INT64_MAX rows with per=2 must not overflow signed int64_t addition in ceiling division.
+    const size_t huge_kv = compute_kv_step_bytes(std::numeric_limits<int64_t>::max(), 1, {KvStepEntry{1, 2}});
+    CHECK(huge_kv == (size_t(1) << 62));
+}
+
+void test_separate_grow_reserve_honored_over_shrink_cap() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1024 * MiB;        // ShrinkAndFree floor (e.g. kPoolRuntimeCapMib)
+    cfg.grow_reserve_bytes = 2560 * MiB;   // Explicit --vram-reserve-mib 2560
+    cfg.wddm_floor_bytes = 1024 * MiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    // 1800 MiB free: above 1024 MiB shrink floor, below 2560 MiB grow reserve -> Hold (must NOT steal reserve).
+    VramBudgetSnapshot s1{};
+    s1.dxgi_valid = true;
+    s1.dxgi_budget_bytes = 7500 * MiB;
+    s1.dxgi_usage_bytes = 4600 * MiB;  // 2900 MiB DXGI room
+    s1.cuda_free_bytes = 1800 * MiB;
+    s1.kv_step_bytes = 32 * MiB;
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, s1);
+    CHECK(d1.effective_margin_bytes == 1024 * MiB);
+    CHECK(d1.grow_margin_bytes == 2560 * MiB);
+    CHECK(d1.action == VramPressureAction::Hold);
+    CHECK(d1.grow_budget_bytes == 0);
+
+    // 900 MiB free: below 1024 MiB shrink floor -> ShrinkAndFree by 124 MiB.
+    VramBudgetSnapshot s2 = s1;
+    s2.cuda_free_bytes = 900 * MiB;
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, s2);
+    CHECK(d2.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d2.shrink_target_bytes == 124 * MiB);
+
+    // 3000 MiB free and 2900 MiB DXGI room: above 2560 + 64 = 2624 -> GrowCache bounded by min(dxgi, cuda) headroom.
+    VramBudgetSnapshot s3 = s1;
+    s3.cuda_free_bytes = 3000 * MiB;
+    const VramPressureDecision d3 = evaluate_vram_budget(cfg, s3);
+    CHECK(d3.action == VramPressureAction::GrowCache);
+    CHECK(d3.grow_margin_bytes == 2560 * MiB);
+    CHECK(d3.grow_budget_bytes == 276 * MiB);  // 7500 - 4600 - 2624 = 276 MiB
+}
+
+void test_small_card_deadband_avoids_false_panic_shrink() {
+    // 8 GB GPU (Linux or Windows) with default 256 MiB load reserve -> keep = 128 MiB, shrink floor = 64 MiB.
+    // Post-load CUDA graph captures + cuBLAS workspace (~180 MiB) leave ~76 MiB free: must Hold, not ShrinkAndFree.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 64 * MiB;
+    cfg.grow_reserve_bytes = 128 * MiB;
+    cfg.wddm_floor_bytes = 64 * MiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    VramBudgetSnapshot post_graphs{};
+    post_graphs.dxgi_valid = true;
+    post_graphs.dxgi_budget_bytes = 7200 * MiB;
+    post_graphs.dxgi_usage_bytes = 7100 * MiB;   // 100 MiB DXGI room >= 64 MiB floor
+    post_graphs.cuda_free_bytes = 76 * MiB;      // 76 MiB >= 64 MiB floor, < 128 + 64 MiB grow
+    post_graphs.kv_step_bytes = 16 * MiB;
+    const VramPressureDecision d_hold = evaluate_vram_budget(cfg, post_graphs);
+    CHECK(d_hold.action == VramPressureAction::Hold);
+    CHECK(d_hold.can_cover_need);
+
+    // Genuine external VRAM hog drops cuda_free to 30 MiB -> ShrinkAndFree must still fire immediately.
+    VramBudgetSnapshot hog = post_graphs;
+    hog.cuda_free_bytes = 30 * MiB;
+    const VramPressureDecision d_shrink = evaluate_vram_budget(cfg, hog);
+    CHECK(d_shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_shrink.shrink_target_bytes == 34 * MiB);
+
+    // Genuine WDDM DXGI pressure (usage within 20 MiB of budget) -> ShrinkAndFree must still fire before spill.
+    VramBudgetSnapshot wddm_hog = post_graphs;
+    wddm_hog.dxgi_usage_bytes = 7180 * MiB;
+    const VramPressureDecision d_wddm = evaluate_vram_budget(cfg, wddm_hog);
+    CHECK(d_wddm.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_wddm.shrink_target_bytes == 44 * MiB);
+
+    // After external hog exits (300 MiB free and DXGI room) -> GrowCache recovers experts.
+    VramBudgetSnapshot recovered = post_graphs;
+    recovered.dxgi_usage_bytes = 6800 * MiB;
+    recovered.cuda_free_bytes = 300 * MiB;
+    const VramPressureDecision d_grow = evaluate_vram_budget(cfg, recovered);
+    CHECK(d_grow.action == VramPressureAction::GrowCache);
+    CHECK(d_grow.grow_budget_bytes == 140 * MiB);   // 300 - (128 + 2*16) = 140 MiB
+}
+
+void test_vpool_claim_step_dxgi_vs_physical() {
+    // Issue #534 scenario: 8188 MiB display-less dGPU (e.g. RTX 4060 Laptop with display on iGPU).
+    // Windows DXGI reports a 7188 MiB budget; model + dense weights already occupy 3260 MiB (cuda_free = 4928 MiB).
+    // With reserve = 256 MiB, default DXGI budget stops at 7188 - 3260 - 256 = 3672 MiB;
+    // opt-in physical mode claims up to 4928 - 256 = 4672 MiB (+1000 MiB) while strictly keeping 256 MiB free.
+    auto simulate_claim = [](bool ignore_dxgi, uint64_t initial_cuda_free, uint64_t dxgi_budget,
+                             uint64_t initial_dxgi_usage, uint64_t margin, uint64_t limit) -> uint64_t {
+        constexpr uint64_t kPage = 2 * MiB;
+        constexpr uint64_t kStep = 256 * MiB;
+        uint64_t pool = 0;
+        uint64_t cuda_free = initial_cuda_free;
+        uint64_t dxgi_usage = initial_dxgi_usage;
+        for (int iter = 0; iter < 128; ++iter) {
+            VpoolClaimStepInput in{};
+            in.ignore_dxgi_budget = ignore_dxgi;
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = dxgi_budget;
+            in.dxgi_usage_bytes = dxgi_usage;
+            in.cuda_free_bytes = cuda_free;
+            in.margin_bytes = margin;
+            in.page_bytes = kPage;
+            in.step_bytes = kStep;
+            in.current_pool_bytes = pool;
+            in.limit_bytes = limit;
+            const uint64_t room = compute_vpool_claim_step(in);
+            if (room == 0) break;
+            CHECK(room <= kStep);
+            const uint64_t got = (room / kPage) * kPage;
+            CHECK(got >= kPage);
+            CHECK(got <= cuda_free);
+            pool += got;
+            cuda_free -= got;
+            dxgi_usage += got;
+        }
+        // Physical margin invariant must ALWAYS hold in both modes.
+        CHECK(cuda_free >= margin);
+        CHECK(pool <= limit);
+        return pool;
+    };
+
+    const uint64_t model_limit = 19374 * MiB;
+    const uint64_t dxgi_claimed =
+        simulate_claim(/*ignore_dxgi=*/false, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, model_limit);
+    // Exact match to Issue #534 log: 7188 - 3260 - 256 = 3672 MiB claimed under DXGI budget.
+    CHECK(dxgi_claimed == 3672 * MiB);
+
+    const uint64_t phys_claimed =
+        simulate_claim(/*ignore_dxgi=*/true, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, model_limit);
+    // Physical mode claims 4928 - 256 = 4672 MiB (+1000 MiB over DXGI), leaving exact 256 MiB physical margin.
+    CHECK(phys_claimed == 4672 * MiB);
+    CHECK(phys_claimed == dxgi_claimed + 1000 * MiB);
+
+    // Model limit smaller than physical free caps the claim even in physical mode.
+    const uint64_t capped_claimed =
+        simulate_claim(/*ignore_dxgi=*/true, 4928 * MiB, 7188 * MiB, 3260 * MiB, 256 * MiB, 1024 * MiB);
+    CHECK(capped_claimed == 1024 * MiB);
+
+    // Exact page boundary: cuda_free == margin + page returns 0; margin + 2*page returns 2*page.
+    VpoolClaimStepInput edge{};
+    edge.ignore_dxgi_budget = true;
+    edge.cuda_free_bytes = 258 * MiB;   // == margin (256) + page (2)
+    edge.margin_bytes = 256 * MiB;
+    edge.page_bytes = 2 * MiB;
+    edge.step_bytes = 256 * MiB;
+    edge.limit_bytes = 4096 * MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 260 * MiB;   // margin (256) + 4 MiB -> claims 4 MiB, leaves 256 MiB
+    CHECK(compute_vpool_claim_step(edge) == 4 * MiB);
+
+    edge.cuda_free_bytes = 256 * MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 100 * MiB;   // below margin
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.cuda_free_bytes = 2000 * MiB;
+    edge.margin_bytes = std::numeric_limits<uint64_t>::max() - MiB;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+
+    edge.margin_bytes = 256 * MiB;
+    edge.page_bytes = 0;
+    CHECK(compute_vpool_claim_step(edge) == 0);
+}
+
+void test_evaluate_vram_budget_ignore_dxgi_physical_mode() {
+    // Issue #534 runtime guard: once physical pool fills above DXGI budget (7930 MiB > 7188 MiB),
+    // default mode would immediately ShrinkAndFree back to DXGI budget; opt-in physical mode holds
+    // while physical cuda_free stays above margin, still shrinks on real physical VRAM pressure,
+    // and recovers when physical cuda_free returns.
+    VramBudgetConfig default_cfg{};
+    default_cfg.wddm_active = true;
+    default_cfg.reserve_bytes = 128 * MiB;
+    default_cfg.grow_reserve_bytes = 256 * MiB;
+    default_cfg.wddm_floor_bytes = 128 * MiB;
+    default_cfg.arena_hysteresis_bytes = 64 * MiB;
+    default_cfg.ignore_dxgi_budget = false;
+
+    VramBudgetConfig phys_cfg = default_cfg;
+    phys_cfg.ignore_dxgi_budget = true;
+
+    VramBudgetSnapshot over_dxgi{};
+    over_dxgi.dxgi_valid = true;
+    over_dxgi.dxgi_budget_bytes = 7188 * MiB;
+    over_dxgi.dxgi_usage_bytes = 7930 * MiB;   // 742 MiB over DXGI budget
+    over_dxgi.cuda_free_bytes = 200 * MiB;     // healthy physical headroom (>= 128 MiB shrink floor)
+    over_dxgi.kv_step_bytes = 16 * MiB;
+
+    const VramPressureDecision d_def = evaluate_vram_budget(default_cfg, over_dxgi);
+    CHECK(d_def.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d_def.can_cover_need);
+    CHECK(d_def.shrink_target_bytes == 870 * MiB);   // 7930 + 128 - 7188
+
+    const VramPressureDecision d_phys_hold = evaluate_vram_budget(phys_cfg, over_dxgi);
+    CHECK(d_phys_hold.action == VramPressureAction::Hold);
+    CHECK(d_phys_hold.can_cover_need);
+
+    // Real physical VRAM pressure (another process takes 120 MiB on the dGPU) still triggers ShrinkAndFree.
+    VramBudgetSnapshot phys_pressure = over_dxgi;
+    phys_pressure.cuda_free_bytes = 80 * MiB;   // below 128 MiB floor
+    const VramPressureDecision d_phys_shrink = evaluate_vram_budget(phys_cfg, phys_pressure);
+    CHECK(d_phys_shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d_phys_shrink.can_cover_need);
+    CHECK(d_phys_shrink.shrink_target_bytes == 48 * MiB);   // 128 - 80
+
+    // KV growth covered from vpool_ handles succeeds in physical mode even while dxgi_usage > dxgi_budget.
+    VramBudgetSnapshot kv_from_pool = over_dxgi;
+    kv_from_pool.vpool_bytes = 128 * MiB;
+    kv_from_pool.extra_need_bytes = 64 * MiB;
+    const VramPressureDecision d_kv_def = evaluate_vram_budget(default_cfg, kv_from_pool);
+    CHECK(!d_kv_def.can_cover_need);
+    const VramPressureDecision d_kv_phys = evaluate_vram_budget(phys_cfg, kv_from_pool);
+    CHECK(d_kv_phys.can_cover_need);
+    CHECK(d_kv_phys.action != VramPressureAction::ShrinkAndFree);
+
+    // Physical headroom recovery allows GrowCache even while dxgi_usage remains above dxgi_budget.
+    VramBudgetSnapshot phys_recover = over_dxgi;
+    phys_recover.cuda_free_bytes = 400 * MiB;   // > 256 + 2*16 + 64 = 352 MiB
+    const VramPressureDecision d_phys_grow = evaluate_vram_budget(phys_cfg, phys_recover);
+    CHECK(d_phys_grow.action == VramPressureAction::GrowCache);
+    CHECK(d_phys_grow.grow_budget_bytes == 112 * MiB);   // 400 - (256 + 32)
+}
+
+void test_wddm_vpool_kv_growth_no_dxgi_double_count() {
+    // Windows 11 8 GB WDDM scenario (7,131 MiB DXGI budget, 6,620 MiB DXGI usage including 386 MiB of arena_ handles
+    // just unmapped into vpool_ without cuMemRelease, 256 MiB runtime shrink reserve, growing KV by 384 MiB):
+    // subtracting from_pool = min(386, 384) = 384 MiB leaves ext_more = 0 and spare vpool = 2 MiB -> satisfies
+    // can_cover_need without false KvFull, whereas genuine external shortfall (only 128 MiB in vpool_, ext_more =
+    // 256 MiB -> 6620 + 256 + 256 = 7132 > 7131) still triggers ShrinkAndFree.
+    VramBudgetConfig wcfg{};
+    wcfg.wddm_active = true;
+    wcfg.reserve_bytes = 256 * MiB;
+    wcfg.grow_reserve_bytes = 512 * MiB;
+    wcfg.wddm_floor_bytes = 256 * MiB;
+    wcfg.arena_hysteresis_bytes = 64 * MiB;
+
+    const uint64_t more_b = 384 * MiB;
+    const uint64_t have_b = 386 * MiB;
+    const uint64_t from_pool_b = std::min(have_b, more_b);
+    VramBudgetSnapshot s_covered{};
+    s_covered.dxgi_valid = true;
+    s_covered.dxgi_budget_bytes = 7131 * MiB;
+    s_covered.dxgi_usage_bytes = 6620 * MiB;
+    s_covered.cuda_free_bytes = 1100 * MiB;
+    s_covered.vpool_bytes = have_b - from_pool_b;
+    s_covered.extra_need_bytes = more_b - from_pool_b;
+    const VramPressureDecision d_covered = evaluate_vram_budget(wcfg, s_covered);
+    CHECK(d_covered.can_cover_need);
+    CHECK(d_covered.action != VramPressureAction::ShrinkAndFree);
+
+    const uint64_t short_have_b = 128 * MiB;
+    const uint64_t short_from_b = std::min(short_have_b, more_b);
+    VramBudgetSnapshot s_short = s_covered;
+    s_short.vpool_bytes = short_have_b - short_from_b;
+    s_short.extra_need_bytes = more_b - short_from_b;
+    const VramPressureDecision d_short = evaluate_vram_budget(wcfg, s_short);
+    CHECK(!d_short.can_cover_need);
+    CHECK(d_short.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_short.shrink_target_bytes == 1 * MiB);   // 6620 + 256 + 256 - 7131 = 1 MiB
+}
+
+// Issue #579: --vram-pool-physical changed nothing because, under WDDM, cudaMemGetInfo's free figure is capped by the
+// DXGI budget too (dxgi_used + cuda_free == 7188 MiB in every log line).  On that RTX 4060 Laptop 8 GB with 3260 MiB
+// used, CUDA reads 7188 - 3260 = 3928 MiB free while the card (NVML) has 8188 - 3260 = 4928 MiB.
+void test_vram_physical_sizing_free_579() {
+    // the switch off (default): sizing_free_bytes() returns CUDA's figure untouched, whatever a reader would say
+    CHECK(!vram_physical_on());
+    CHECK(sizing_free_bytes(3928 * MiB) == 3928 * MiB);
+    CHECK(pick_sizing_free(false, true, 4928 * MiB, 3928 * MiB) == 3928 * MiB);
+    // on, and the card answered: its figure; on, but it did not answer: CUDA's
+    CHECK(pick_sizing_free(true, true, 4928 * MiB, 3928 * MiB) == 4928 * MiB);
+    CHECK(pick_sizing_free(true, false, 0, 3928 * MiB) == 3928 * MiB);
+
+    static bool answer = true;
+    vram_physical_reader().store(+[](size_t& f) {
+        f = (size_t) (4928 * MiB);
+        return answer;
+    });
+    CHECK(vram_physical_on());
+    CHECK(sizing_free_bytes(3928 * MiB) == 4928 * MiB);
+    answer = false;
+    CHECK(sizing_free_bytes(3928 * MiB) == 3928 * MiB);
+    vram_physical_reader().store(nullptr);
+    CHECK(!vram_physical_on());
+
+    // The pool's claim with DXGI ignored, fed CUDA's capped figure (the #579 bug) and the card's (the fix).
+    auto claim = [](uint64_t free_now) {
+        uint64_t pool = 0;
+        for (int i = 0; i < 128; ++i) {
+            VpoolClaimStepInput in{};
+            in.ignore_dxgi_budget = true;
+            in.dxgi_valid = true;
+            in.dxgi_budget_bytes = 7188 * MiB;
+            in.dxgi_usage_bytes = 3260 * MiB + pool;
+            in.cuda_free_bytes = free_now - pool;
+            in.margin_bytes = 256 * MiB;
+            in.page_bytes = 2 * MiB;
+            in.step_bytes = 256 * MiB;
+            in.current_pool_bytes = pool;
+            in.limit_bytes = 19374 * MiB;
+            const uint64_t room = compute_vpool_claim_step(in) / (2 * MiB) * (2 * MiB);
+            if (room == 0) break;
+            pool += room;
+        }
+        return pool;
+    };
+    CHECK(claim(3928 * MiB) == 3672 * MiB);   // the #579 log: the same 3672 MiB as under the budget
+    CHECK(claim(4928 * MiB) == 4672 * MiB);   // the card's figure: +1000 MiB, 256 MiB still kept free
+
+    // The runtime guard once the cache sits past the budget: CUDA's figure reads ~0 there and would shrink it back;
+    // the card's figure (300 MiB really free) holds.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 128 * MiB;
+    cfg.grow_reserve_bytes = 256 * MiB;
+    cfg.wddm_floor_bytes = 128 * MiB;
+    cfg.ignore_dxgi_budget = true;
+    VramBudgetSnapshot past{};
+    past.dxgi_valid = true;
+    past.dxgi_budget_bytes = 7188 * MiB;
+    past.dxgi_usage_bytes = 7888 * MiB;
+    past.cuda_free_bytes = 0;   // CUDA's figure past the budget
+    CHECK(evaluate_vram_budget(cfg, past).action == VramPressureAction::ShrinkAndFree);
+    past.cuda_free_bytes = 300 * MiB;   // the card's
+    CHECK(evaluate_vram_budget(cfg, past).action == VramPressureAction::Hold);
+}
+
+void test_wddm_margin_env_parsing() {
+    CHECK(parse_wddm_vram_floor_bytes(nullptr) == kDefaultWddmVramFloorBytes);
+    CHECK(parse_wddm_vram_floor_bytes("") == kDefaultWddmVramFloorBytes);
+    CHECK(parse_wddm_vram_floor_bytes("512") == 512 * MiB);
+    CHECK(parse_wddm_vram_floor_bytes("1024") == 1 * GiB);
+    CHECK(parse_wddm_vram_floor_bytes("0") == 0);
+    CHECK(parse_wddm_vram_floor_bytes("-128") == 0);
+}
+
+void test_stale_dxgi_reclaim_stops_shrink_spiral() {
+    // Reproduces WDDM HIP sawtooth (e.g. RX 7800 XT #509 / RX 9070 XT): after vmm_unmap frees 192 MiB,
+    // cuda_free increases immediately while DXGI CurrentUsage stays stale at 12042 MiB.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1280 * MiB;
+    cfg.wddm_floor_bytes = 1 * GiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    DxgiReclaimTracker tracker;
+
+    VramBudgetSnapshot s0{};
+    s0.dxgi_valid = true;
+    s0.dxgi_budget_bytes = 13183 * MiB;
+    s0.dxgi_usage_bytes = 12042 * MiB;
+    s0.cuda_free_bytes = 1361 * MiB;
+    s0.pending_dxgi_reclaim_bytes = tracker.observe(s0.dxgi_valid, s0.dxgi_usage_bytes);
+    const VramPressureDecision d0 = evaluate_vram_budget(cfg, s0);
+    CHECK(d0.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d0.shrink_target_bytes == 139 * MiB);  // 12042 + 1280 - 13183
+
+    // Engine shrinks one 192 MiB arena piece.
+    tracker.note_reclaim(s0.dxgi_valid, s0.dxgi_usage_bytes, 192 * MiB);
+
+    // Next poll: DXGI stays frozen at 12042 MiB while cuda_free rose to 1553 MiB.
+    // Must Hold (no repeat ShrinkAndFree, and no GrowCache while raw DXGI still shows tight usage).
+    VramBudgetSnapshot s1 = s0;
+    s1.cuda_free_bytes = 1553 * MiB;
+    s1.pending_dxgi_reclaim_bytes = tracker.observe(s1.dxgi_valid, s1.dxgi_usage_bytes);
+    CHECK(s1.pending_dxgi_reclaim_bytes == 192 * MiB);
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, s1);
+    CHECK(d1.action == VramPressureAction::Hold);
+
+    // Real external pressure drops DXGI budget further: must still ShrinkAndFree immediately.
+    VramBudgetSnapshot s2 = s1;
+    s2.dxgi_budget_bytes = 12900 * MiB;
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, s2);
+    CHECK(d2.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d2.shrink_target_bytes == 230 * MiB);  // (12042 - 192) + 1280 - 12900
+
+    // Partial DXGI drop retires reflected portion cleanly.
+    CHECK(tracker.observe(true, 11942 * MiB) == 92 * MiB);
+    // Full drop retires remaining credit.
+    CHECK(tracker.observe(true, 11850 * MiB) == 0);
+
+    // Any DXGI increase resets stale credit immediately so new usage is never masked.
+    tracker.note_reclaim(true, 12000 * MiB, 256 * MiB);
+    CHECK(tracker.observe(true, 12010 * MiB) == 0);
+
+    // Subsequent engine growth deducts pending credit.
+    tracker.note_reclaim(true, 12000 * MiB, 256 * MiB);
+    tracker.note_alloc(128 * MiB);
+    CHECK(tracker.pending_bytes() == 128 * MiB);
+    tracker.note_alloc(128 * MiB);
+    CHECK(tracker.pending_bytes() == 0);
+
+    // Reclaim 512 MiB then allocate 256 MiB (e.g. cover()/take_prompt()) -> once DXGI drops 256 MiB, pending == 0.
+    tracker.reset();
+    tracker.note_reclaim(true, 12000 * MiB, 512 * MiB);
+    tracker.note_alloc(256 * MiB);
+    CHECK(tracker.pending_bytes() == 256 * MiB);
+    CHECK(tracker.observe(true, 11744 * MiB) == 0);
+}
+
+void test_wddm_margin_override_changes_vmm_decisions() {
+    // Explicit STRATA_WDDM_MARGIN_MIB=0 must relax DXGI floor below reserve_bytes on VMM, while
+    // explicit STRATA_WDDM_MARGIN_MIB=2048 must enforce a 2048 MiB DXGI floor above reserve_bytes.
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 8000 * MiB;
+    snap.dxgi_usage_bytes = 7850 * MiB;  // dxgi_free = 150 MiB
+    snap.cuda_free_bytes = 2500 * MiB;   // cuda_free plenty
+
+    // Default (unset): reserve = 512 MiB -> DXGI 150 < 512 => ShrinkAndFree.
+    VramBudgetConfig cfg_def{};
+    cfg_def.wddm_active = true;
+    cfg_def.reserve_bytes = 512 * MiB;
+    cfg_def.grow_reserve_bytes = 1024 * MiB;
+    cfg_def.wddm_floor_bytes = 512 * MiB;
+    CHECK(evaluate_vram_budget(cfg_def, snap).action == VramPressureAction::ShrinkAndFree);
+    CHECK(reclaimable_cache_headroom_bytes(cfg_def, snap, 64 * MiB) == 0);
+
+    // Explicit STRATA_WDDM_MARGIN_MIB=0: relaxes DXGI floor to 0 while keeping CUDA effective/grow margins intact.
+    VramBudgetConfig cfg_zero = cfg_def;
+    cfg_zero.wddm_floor_override = true;
+    cfg_zero.wddm_floor_bytes = parse_wddm_vram_floor_bytes("0");
+    const VramPressureDecision d_zero = evaluate_vram_budget(cfg_zero, snap);
+    CHECK(d_zero.action == VramPressureAction::GrowCache);
+    CHECK(d_zero.effective_margin_bytes == 512 * MiB);
+    CHECK(d_zero.grow_margin_bytes == 1024 * MiB);
+    CHECK(reclaimable_cache_headroom_bytes(cfg_zero, snap, 64 * MiB) == 86 * MiB);
+
+    // Explicit STRATA_WDDM_MARGIN_MIB=2048: DXGI floor becomes 2048 MiB even when reserve_bytes=512 MiB.
+    VramBudgetSnapshot snap_hi{};
+    snap_hi.dxgi_valid = true;
+    snap_hi.dxgi_budget_bytes = 10000 * MiB;
+    snap_hi.dxgi_usage_bytes = 8500 * MiB;  // dxgi_free = 1500 MiB (> 1024 grow_reserve, < 2048 override)
+    snap_hi.cuda_free_bytes = 3000 * MiB;
+    VramBudgetConfig cfg_hi = cfg_def;
+    cfg_hi.wddm_floor_override = true;
+    cfg_hi.wddm_floor_bytes = parse_wddm_vram_floor_bytes("2048");
+    const VramPressureDecision d_hi = evaluate_vram_budget(cfg_hi, snap_hi);
+    CHECK(d_hi.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d_hi.shrink_target_bytes == 548 * MiB);  // 8500 + 2048 - 10000
+    CHECK(d_hi.effective_margin_bytes == 512 * MiB);
+    CHECK(reclaimable_cache_headroom_bytes(cfg_hi, snap_hi, 64 * MiB) == 0);
+}
+
+void test_plan_vpool_resize_pre_unmap_and_bounded_reclaim() {
+    // 2B: Pre-unmap WDDM snapshot (arena still committed in DXGI CurrentUsage) detects shortfall when raising reserve
+    // for elastic vision, whereas an inflated post-unmap DXGI usage would have falsely seen surplus.
+    VramBudgetSnapshot pre_unmap{};
+    pre_unmap.dxgi_valid = true;
+    pre_unmap.dxgi_budget_bytes = 7100 * MiB;
+    pre_unmap.dxgi_usage_bytes = 6600 * MiB;  // dxgi_room = 500 MiB (arena committed)
+    pre_unmap.cuda_free_bytes = 900 * MiB;
+    const VpoolResizePlan p_shrink = plan_vpool_resize(pre_unmap, /*ignore_dxgi=*/false, 1700 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_shrink.release_bytes == 1200 * MiB);
+    CHECK(p_shrink.claim_cap_bytes == 0);
+
+    // 2A: Lowering reserve back down after vision exits bounds reclaim cap to raw (dxgi_room - target_reserve),
+    // ignoring stale pending_dxgi_reclaim_bytes and never passing an uncapped 15 GiB room_cap into WDDM cuMemCreate.
+    VramBudgetSnapshot after_vision{};
+    after_vision.dxgi_valid = true;
+    after_vision.dxgi_budget_bytes = 7100 * MiB;
+    after_vision.dxgi_usage_bytes = 5400 * MiB;  // raw dxgi_room = 1700 MiB
+    after_vision.pending_dxgi_reclaim_bytes = 600 * MiB;  // stale credit must NOT inflate reclaim cap
+    after_vision.cuda_free_bytes = 2500 * MiB;
+    const VpoolResizePlan p_reclaim =
+        plan_vpool_resize(after_vision, /*ignore_dxgi=*/false, 500 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_reclaim.release_bytes == 0);
+    CHECK(p_reclaim.claim_cap_bytes == 1200 * MiB);  // min(15000, 1700 - 500)
+
+    // Physical mode (--vram-physical): ignores DXGI and bounds reclaim by cuda_free - target_reserve.
+    const VpoolResizePlan p_phys =
+        plan_vpool_resize(after_vision, /*ignore_dxgi=*/true, 500 * MiB, 2 * MiB, 15000 * MiB);
+    CHECK(p_phys.release_bytes == 0);
+    CHECK(p_phys.claim_cap_bytes == 2000 * MiB);  // min(15000, 2500 - 500)
+}
+
+void test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi() {
+    // Reproduces #597 hysteresis re-grow churn: pool_on_ shrink floor = 1024 MiB, grow floor = 2048 MiB,
+    // free VRAM = 1800 MiB (between 1024 and 2048). Reclaimable headroom for end_read/narrow_stage must be 0,
+    // even when stale pending_dxgi_reclaim_bytes is non-zero.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1024 * MiB;
+    cfg.grow_reserve_bytes = 2048 * MiB;
+    cfg.wddm_floor_bytes = 1024 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 15000 * MiB;
+    snap.dxgi_usage_bytes = 13200 * MiB;
+    snap.cuda_free_bytes = 1800 * MiB;
+    snap.pending_dxgi_reclaim_bytes = 512 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 64 * MiB) == 0);
+
+    // Above grow_reserve_bytes + slack (2048 + 64 = 2112 MiB), only raw headroom above 2112 MiB is reclaimable.
+    snap.cuda_free_bytes = 2500 * MiB;
+    snap.dxgi_usage_bytes = 12700 * MiB;  // dxgi_free = 2300 MiB -> min(388, 188) = 188 MiB
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 64 * MiB) == 188 * MiB);
+}
+
+void test_adaptive_wddm_headroom() {
+    // 1. Explicit numeric ceiling is preserved verbatim and clamped by learned backoff.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.physical_free_bytes = 700 * int64_t(MiB);
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        in.dxgi_local_bytes = 7195 * int64_t(MiB);
+        in.requested_headroom_mib = 128;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 128);
+        in.learned_limit_mib = 96;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 96);
+    }
+
+    // 2. Clean 8 GB RTX 5050 Laptop (total=8123, budget=7195, other=150, phys_res=512):
+    //    slack=928 - (512 + 150 + 64) = 202 MiB -> quantized to 192 MiB (below ~250 MiB WDDM cliff).
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
+        in.dxgi_local_bytes = 6940 * int64_t(MiB);
+        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);  // other = 150 MiB
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
+
+        // Light browser load (other = 280 MiB): 928 - (512 + 280 + 64) = 72 MiB -> 64 MiB.
+        in.physical_free_bytes = (8123 - 6940 - 280) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 64);
+
+        // Heavy browser/video load (other = 500 MiB): yields completely to 0 MiB.
+        in.physical_free_bytes = (8123 - 6940 - 500) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+    }
+
+    // 3. Live DXGI budget drop (Windows preempts 200 MiB before competing app allocates):
+    //    must immediately shrink instead of treating lower budget as extra WDDM slack.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 8123 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 7195 * int64_t(MiB);
+        in.dxgi_budget_bytes = 6995 * int64_t(MiB);  // dropped by 200 MiB
+        in.dxgi_local_bytes = 6940 * int64_t(MiB);
+        in.physical_free_bytes = (8123 - 6940 - 150) * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+
+        // Once competing app exits and budget restores to peak, headroom recovers cleanly.
+        in.dxgi_budget_bytes = 7195 * int64_t(MiB);
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 192);
+    }
+
+    // 4. Tier caps: 12 GB card capped at 384 MiB, 16 GB / 24 GB cards capped at 512 MiB.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = true;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        in.physical_reserve_mib = 512;
+        in.physical_total_bytes = 12288 * int64_t(MiB);
+        in.dxgi_budget_bytes = 10800 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 10800 * int64_t(MiB);
+        in.dxgi_local_bytes = 10000 * int64_t(MiB);
+        in.physical_free_bytes = (12288 - 10000 - 200) * int64_t(MiB);  // slack=1488, unclaimed=712 -> cap 384
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 384);
+
+        in.physical_total_bytes = 16384 * int64_t(MiB);
+        in.dxgi_budget_bytes = 14745 * int64_t(MiB);
+        in.dxgi_budget_peak_bytes = 14745 * int64_t(MiB);
+        in.dxgi_local_bytes = 14000 * int64_t(MiB);
+        in.physical_free_bytes = (16384 - 14000 - 300) * int64_t(MiB);  // slack=1639, unclaimed=763 -> cap 512
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 512);
+
+        // Learned backoff cap still dominates auto.
+        in.learned_limit_mib = 256;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 256);
+    }
+
+    // 5. Missing telemetry fails closed to 0 MiB.
+    {
+        AdaptiveHeadroomInput in{};
+        in.valid = false;
+        in.requested_headroom_mib = kElasticHeadroomAuto;
+        CHECK(compute_adaptive_wddm_headroom_mib(in) == 0);
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_wddm_floor_and_reserve();
+    test_dual_dxgi_and_cuda_constraints_with_vpool();
+    test_hysteresis_hold_and_grow();
+    test_rate_limiter();
+    test_kv_step_and_overflow_safety();
+    test_separate_grow_reserve_honored_over_shrink_cap();
+    test_small_card_deadband_avoids_false_panic_shrink();
+    test_vpool_claim_step_dxgi_vs_physical();
+    test_evaluate_vram_budget_ignore_dxgi_physical_mode();
+    test_wddm_vpool_kv_growth_no_dxgi_double_count();
+    test_vram_physical_sizing_free_579();
+    test_wddm_margin_env_parsing();
+    test_stale_dxgi_reclaim_stops_shrink_spiral();
+    test_wddm_margin_override_changes_vmm_decisions();
+    test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
+    test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
+    test_adaptive_wddm_headroom();
+    if (failed) {
+        std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
+        return 1;
+    }
+    std::printf("poly_vram_budget_test: ok\n");
+    return 0;
+}

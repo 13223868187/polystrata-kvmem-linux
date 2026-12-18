@@ -1,0 +1,73 @@
+﻿# Windows 侧 kvmem 真实启动参数（从 D:\ninfer\gateway\config.json 提取）
+# model id: qwen4-35b-a3b-gsq-iq2s
+# engine  : D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\runtime\python\python.exe
+# cwd     : D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\backends\polystrata
+#
+# env:
+export STRATA_FATTN=1
+export STRATA_FDEC=1
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export STRATA_UNDECLARED_TOOL_CALLS=call
+export STRATA_REASONING_LOOP_RECOVERY=recover
+export STRATA_REPEAT_STOP_TOKENS=64
+#
+# pathPrepend: D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\workers\polystrata
+#
+# 完整 argv（每行一个 token，保持顺序）:
+D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\tools\polystrata\server.py
+--source
+D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\backends\polystrata
+--worker
+D:\ninfer\engine-kvmem\kvmem-v0.20.poly2\kvmem-v0.20.poly2\workers\polystrata\strata-poly.exe
+--model
+D:\ninfer\models\qwen4\Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ2_S-00001-of-00002.gguf
+--gpu
+GPU-595c8ad3-71d4-9c92-4a39-d64091ebaecf
+--kvmem-block-tokens
+32
+--thinking-mode
+default
+--no-preserve-thinking
+--budget
+32768
+--host-mib
+4096
+--prefill
+512
+--sink
+10240
+--recent
+1024
+--retained-sessions
+1
+--model-alias
+qwen4-35b-a3b-gsq-iq2s
+--context
+262144
+--reserve
+4096
+--vram-reserve-mib
+256
+--concurrency
+1
+--max-tokens
+32768
+--kv-type
+q8_0
+--mtp-drafts
+3
+--query-scorer
+page-softmax
+--score-agg
+mean
+--graph-alpha
+0.2
+--no-lrfu
+--thinking-budget
+8192
+--
+--elastic-experts-headroom
+--expert-swaps
+256
+--defer-rank
+0

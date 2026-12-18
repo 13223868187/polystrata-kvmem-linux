@@ -1,0 +1,36 @@
+启动命令（方案 4.1 路线，WSL 实测）：
+  python3 tools/polystrata/server.py \
+    --source backends/polystrata --worker build-polystrata/strata-poly \
+    --model /mnt/d/ninfer/models/qwen4/Qwen4-35B-A3B-Uncensored-UD-IQ2_XS-00001-of-00002.gguf \
+    --backend cuda --gpu GPU-595c8ad3-71d4-9c92-4a39-d64091ebaecf \
+    --context 8192 --budget 4096 --reserve 1024 \
+    --host-mib 2048 --prefill 128 --kv-type q8_0 --kvmem-block-tokens 32 \
+    -- --ple-gguf /mnt/d/ninfer/models/qwen4/Qwen4-35B-A3B-ngram-IQ4_NL.gguf
+
+== 服务日志 ==
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] still starting (20 s) - please wait ...
+[strata] still starting (40 s) - please wait ...
+[strata] still starting (60 s) - please wait ...
+KVMEM_SCORING scorer=page-softmax agg=mean lrfu=0 lambda=0.5 top_frac=0.9 graph_alpha=0.2 sample_thinking=1
+KVMEM_LIMITS query_max_tokens=512 query_replay_max_tokens=2048
+KVMEM_KEEP sink_tokens=1024 recent_tokens=1024 sink_source=auto recent_source=auto
+KVMEM_BLOCKS block_tokens=32
+ready: http://127.0.0.1:18200/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 8192 tokens)
+
+== 端点验证 ==
+/health                              -> 200
+/props 片段                          -> "kvmem": {"enabled": true
+/api/monitor/snapshot 开头           -> {"schema_version": 1, "backend": "polystrata", ...
+/v1/models                           -> kvmem-polystrata-qwen4, status {"value": "loaded"}, max_model_len 8192
+显存占用                              -> 6889 MiB / 8188 MiB
+
+== 端到端对话 ==
+请求：{"messages":[{"role":"user","content":"Reply with exactly: KVMem on PolyStrata works."}],"max_tokens":32}
+返回：finish_reason "length"（32 token 全用在 reasoning 里，正文为空，属思考模式默认行为）
+耗时：real 10.085 s
+usage：prompt_tokens 35，completion_tokens 32
+timings：prompt 7124.3 ms（4.9 tok/s），predicted 2819.0 ms
+日志：[strata] done: 32 tokens in 10 s (11.4 tok/s) (length, cancel=False), expert cache 78.5% hit
+提示：想拿到正文，需要在请求里给 reasoning_budget_tokens 或调大 max_tokens。
