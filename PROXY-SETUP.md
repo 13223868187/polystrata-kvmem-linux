@@ -175,6 +175,11 @@ plink.exe -batch -N -L 3128:127.0.0.1:3128 -P <frp端口> -pw <root密码> root@
 6. **Windows bat 中文乱码**：bat 必须纯 ASCII + CRLF（加 `.gitattributes: *.bat text eol=crlf`）。
 7. **plink 交互提示**：不加 `-batch` 会停在 "Press Return to begin session."。
 8. **Squid 认证**：早期配过 basic 认证，后去掉——模式 A 靠安全组限 IP，模式 B 靠 SSH 隧道入口，都无需代理密码。
+9. **陈旧 PID 文件导致 Squid 起不来**：Squid 异常退出后 `/run/squid.pid` 残留，PID 可能被复用给别的进程（如 agent-server），Squid 误判"已在运行"而拒绝启动，supervisord 反复重启失败。解决：supervisor 配置里启动前删 PID 文件：
+   ```ini
+   command=/bin/sh -c "rm -f /run/squid.pid && exec /usr/sbin/squid -N -d 1"
+   ```
+   手动恢复：`rm -f /run/squid.pid && squid -N -d 1`。
 
 ---
 
