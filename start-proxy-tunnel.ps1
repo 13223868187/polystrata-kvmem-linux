@@ -26,7 +26,7 @@ foreach ($p in $plinkPaths) {
 if ($plink) {
     Write-Host "Using plink: $plink" -ForegroundColor Yellow
     Write-Host "Keep this window open. Press Ctrl+C to stop." -ForegroundColor Gray
-    & $plink -N -L "${LOCAL_PORT}:127.0.0.1:3128" -P $PORT_FRP -pw $PASS "${USER}@${HOST_FRP}"
+    & $plink -batch -N -L "${LOCAL_PORT}:127.0.0.1:3128" -P $PORT_FRP -pw $PASS "${USER}@${HOST_FRP}"
 } else {
     Write-Host "plink not found. Using Windows OpenSSH (enter password $PASS)." -ForegroundColor Yellow
     Write-Host "Keep this window open. Press Ctrl+C to stop." -ForegroundColor Gray
