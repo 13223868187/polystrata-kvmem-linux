@@ -1,0 +1,124 @@
+{
+  "port": 8100,
+  "host": "0.0.0.0",
+  "internalLlamaPort": 8199,
+  "internalNinferPort": 8198,
+  "internalPolystrataPort": 8197,
+  "ollamaBase": "http://127.0.0.1:11434",
+  "loadTimeoutMs": 240000,
+  "killStrayOnSwitch": true,
+  "evictOllamaBeforeLlama": false,
+  "logRequests": true,
+  "phoneTunnel": {
+    "enabled": false
+  },
+  "models": [
+    {
+      "id": "qwen4-35b-a3b-q4km",
+      "backend": "polystrata",
+      "name": "Qwen4-35B-A3B UD-Q4_K_M（本机迁移包）",
+      "context_length": 262144,
+      "max_completion_tokens": 32768,
+      "input": [
+        "text"
+      ],
+      "reasoning": {
+        "supported_efforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "default_effort": "high",
+        "mandatory": false
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "seed",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "reasoning_effort"
+      ],
+      "owned_by": "polystrata",
+      "spawn": {
+        "engine": "/opt/kvmem-venv/bin/python3",
+        "cwd": "/workspace/polystrata-ready2",
+        "env": {
+          "STRATA_FATTN": "1",
+          "STRATA_FDEC": "1",
+          "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+          "STRATA_UNDECLARED_TOOL_CALLS": "call"
+        },
+        "pathPrepend": [
+          "/usr/local/cuda/lib64"
+        ],
+        "args": [
+          "/workspace/polystrata-ready2/tools/polystrata/server.py",
+          "--source",
+          "/workspace/polystrata-ready2",
+          "--worker",
+          "/workspace/polystrata-ready2/build-polystrata/strata-poly",
+          "--model",
+          "/workspace/models/qwen4-sc117-q4km/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf",
+          "--kvmem-block-tokens",
+          "32",
+          "--thinking-mode",
+          "default",
+          "--no-preserve-thinking",
+          "--budget",
+          "32768",
+          "--host-mib",
+          "4096",
+          "--prefill",
+          "1024",
+          "--sink",
+          "10240",
+          "--recent",
+          "1024",
+          "--retained-sessions",
+          "1",
+          "--model-alias",
+          "qwen4-35b-a3b-q4km",
+          "--context",
+          "262144",
+          "--reserve",
+          "4096",
+          "--vram-reserve-mib",
+          "256",
+          "--concurrency",
+          "1",
+          "--max-tokens",
+          "32768",
+          "--kv-type",
+          "q8_0",
+          "--mtp-drafts",
+          "3",
+          "--query-scorer",
+          "page-softmax",
+          "--score-agg",
+          "mean",
+          "--graph-alpha",
+          "0.2",
+          "--no-lrfu",
+          "--thinking-budget",
+          "8192",
+          "--",
+          "--ple-gguf",
+          "/workspace/models/qwen4-sc117-ud/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf",
+          "--prompt-int8",
+          "--expert-swaps",
+          "256",
+          "--defer-rank",
+          "0"
+        ]
+      }
+    }
+  ],
+  "hidden": []
+}
